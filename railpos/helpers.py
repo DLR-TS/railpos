@@ -230,6 +230,28 @@ def remove_nan_coordinates(geom: shp.geometry.base.BaseGeometry):
         raise TypeError('Not a valid geometry.')
 
 
+def get_valid_input_geometries(geometries: Iterable[shp.geometry.base.BaseGeometry]):
+    """
+    Clean input geometries (remove nan coordinates, empty geometries, None) and return the valid geometries together
+    with a mask of the valid geometries. Useful if there are other arrays which correspond to the input geometries
+    index-wise which have to be cleaned too.
+
+    Parameters
+    ----------
+    geometries: Iterable[shp.geometry.base.BaseGeometry]
+        Input geometries.
+
+    Returns
+    -------
+
+    """
+    mask_none = [i for i, geom in enumerate(geometries) if geom is not None]
+    geoms = [remove_nan_coordinates(geom) for geom in geometries if geom is not None]
+    mask_valid = [mask_none[i] for i, geom in enumerate(geoms) if not shp.is_empty(geom)]
+    geometries_valid = [geometries[i] for i in mask_valid]
+    return mask_valid, geometries_valid
+
+
 def integrate_signal(signal: np.ndarray, timestamps: np.ndarray, bias: float = None):
     """
     Integrate a signal with respect to time.

@@ -22,10 +22,13 @@ import geopandas as gpd
 import shapely as shp
 import networkx as nx
 from shapely.geometry.base import BaseGeometry
+from shapely.errors import GEOSException
 from typing import Union, List
-from railpos.helpers import check_iterable_of_ints, check_iterable_of_iterables_of_ints, \
-    contains_nan_coordinates, remove_nan_coordinates
 from collections.abc import Iterable
+import logging
+logger = logging.getLogger(__name__)
+from railpos.helpers import check_iterable_of_ints, check_iterable_of_iterables_of_ints, \
+    contains_nan_coordinates, remove_nan_coordinates, get_valid_input_geometries
 
 
 class RailwayMap:
@@ -343,63 +346,58 @@ class RailwayMap:
             self.spatial_index.query(geom, predicate="dwithin", distance=distance) if not contains_nan_coordinates(geom)
             else [])
         return list(indices_near)
+    
 
-    def tracks_near_gnss(self, gdf_pos: gpd.GeoDataFrame, distance, interpolate=True):
-        """
-        Return the track indices of all tracks that are within a margin from a GNSS GeoDataFrame.
-        Internally calls self.tracks_near_geometry.
+    def tracks_near_geometries(self, geometries: Union[Iterable[BaseGeometry], gpd.GeoDataFrame, gpd.GeoSeries],
+                                distance: float, interpolate: bool = True):
+            """
+            Return the track indices of all tracks that are within a margin from a geometry set (GeoDataFrame, GeoSeries
+            or Iterable).
+            Internally calls self.tracks_near_geometry. Mainly thought for point data (GNSS positions).
 
-        Parameters
-        ----------
-        gdf_pos: gpd.GeoDataFrame
-            A GeoDataFrame with the same CRS as self.geo_df which contains point data (the geometries must be shapely
-             Points).
-        distance: float
-            Distance margin for what is considered as near.
-        interpolate: bool, optional
-            If True, the points are used to create a single LineString.
-            If False, the points are used to create a single MultiPoint.
+            Parameters
+            ----------
+            geometries: Union[Iterable[BaseGeometry], gpd.GeoDataFrame, gpd.GeoSeries]
+                GeoDataFrame with the same CRS as self.geo_df or an iterable of geometries in the same coordinate frame.
+                Ideally, it contains point data (the geometries are shapely Points).
+            distance: float
+                Distance margin for what is considered as near.
+            interpolate: bool, optional
+                Is only applied if the data consists uniquely of point data (and optionally invalid geometries which will be
+                removed in the function). If the geometries contain other geometry types, interpolate will be set to False.
+                If True, the points are used to create a single LineString.
 
-        Returns
-        -------
-        indices_near: np.ndarray
-            Integer indices of self.geo_df that are considered near to the GNSS points.
+            Returns
+            -------
+            indices_near: list
+                Integer indices of self.gdf that are considered near.
 
-        """
-        geoms = [remove_nan_coordinates(geom) for geom in gdf_pos.geometry]
-        geoms = [geom for geom in geoms if not shp.is_empty(geom)]
-        if interpolate and len(geoms) > 1:
-            geom = shp.LineString(geoms)
-        else:
-            geom = shp.MultiPoint(geoms)
-        indices_near = self.tracks_near_geometry(geom, distance)
-        return indices_near
+            """
 
-    def tracks_near_geometries(self, geometries: Union[Iterable[BaseGeometry], gpd.GeoDataFrame], distance=100):
-        """
-        Get all tracks closer than distance to a set of geometries.
+            if isinstance(geometries, gpd.GeoDataFrame) or isinstance(geometries, gpd.GeoSeries):
+                geometries = [geom for geom in geometries.geometry]
 
-        Parameters
-        ----------
-        geometries : Union[Iterable[BaseGeometry], gpd.GeoDataFrame]
-            Input set of geometries.
-        distance : float, optional
-            Maximal distance to the geometry set of a track to be included in the output. The default is 100.
+            geometries = [remove_nan_coordinates(geom) for geom in geometries if geom is not None]
+            geometries = [geom for geom in geometries if not shp.is_empty(geom)]
 
-        Returns
-        -------
-        indices_near : list(int)
-            Track integer indices of all tracks which are closer than distance to any of the input geometries.
+            if interpolate and len(geometries) > 1:
+                try:
+                    geom = shp.LineString(geometries)
+                    return self.tracks_near_geometry(geom, distance=distance)
+                except (TypeError, ValueError, GEOSException):
+                    pass
 
-        """
-        indices_near = list()
-        if isinstance(geometries, gpd.GeoDataFrame):
-            geometries = geometries.geometry
-        for geom in geometries:
-            if geom is not None:
-                indices_near.extend(self.tracks_near_geometry(geom, distance=distance))
-        indices_near = list(set(indices_near))
-        return indices_near
+            # simple case: decide for performance reasons
+            if 0 < len(geometries) < 25000:
+                geom = shp.unary_union([shp.unary_union(geometries[i:i + 2000]) for i in range(0, len(geometries), 2000)])
+                indices_near = self.tracks_near_geometry(geom, distance=distance)
+            else:
+                indices_near = list()
+                for geom in geometries:
+                    indices_near.extend(self.tracks_near_geometry(geom, distance=distance))
+                indices_near = list(set(indices_near))
+            return indices_near
+
 
     def distances_to_tracks(self, geom: BaseGeometry):
         """
@@ -625,8 +623,9 @@ class RailwayMap:
     # ============================================================
 
 
-    def find_paths_for_data_points(self, data: Union[Iterable[shp.Point], gpd.GeoDataFrame], distance: float = 30,
-                                   interpolate: bool = True, cutoff: int = None, distance_start_end: float = 30):
+    def find_paths_for_data_points(self, data: Union[Iterable[shp.Point], gpd.GeoDataFrame, gpd.GeoSeries],
+                                   distance: float = 30, interpolate: bool = True, cutoff: int = None,
+                                   distance_start_end: float = 30):
         """
         Determine all valid paths in the railway network that connect tracks close to the first and the last data point.
         Note that in case the start and end points are in vicinity of each other (in the magnitude of the distance
@@ -637,8 +636,8 @@ class RailwayMap:
 
         Parameters
         ----------
-        data : Iterable of shapely Points or geopandas.GeoDataFrame containing point data.
-            Input data (geometries/positions).
+        data : Iterable of shapely Points, a geopandas.GeoDataFrame or a geopandas.GeoSeries containing point data as
+            geometries. Input data for path search (geometries/positions).
         distance : float, optional
             Only tracks within this distance to the (interpolated) data will be considered. The default is 30.
         interpolate : bool, optional
@@ -646,7 +645,7 @@ class RailwayMap:
             considered. This avoids that connecting tracks are not contained in the subgraph, e.g., if they are short
             and the vehicle moves fast. The default is True.
         cutoff : int, optional
-            Maximal length of a railway path (number of tracks). Avoids large computation times in large networks.
+            Maximal length of a railway path (in number of tracks). Avoids large computation times in large networks.
             The default is None.
         distance_start_end : float, optional
             Distance to start and end points in which potential start and end tracks are looked for. The default is 30.
@@ -660,17 +659,27 @@ class RailwayMap:
 
         """
 
-        try:
-            start = data.geometry.iloc[0]
-            end = data.geometry.iloc[-1]
-        except IndexError:
-            start = data[0]
-            end = data[-1]
+        nr_input = len(data)
+        if isinstance(data, gpd.GeoDataFrame) or isinstance(data, gpd.GeoSeries):
+            data = [geom for geom in data.geometry]
+
+        mask, data = get_valid_input_geometries(data)
+        if len(data) == 0:
+            return []
+
+        if 0 not in mask or nr_input - 1 not in mask:
+            logger.warning(f'The start or end geometry is invalid or empty. Paths are only returned for the first and'
+                           f'last valid and nonempty geometries.')
+
+        start, end = data[0], data[-1]
 
         start_tracks = self.tracks_near_geometry(start, distance_start_end)
         end_tracks = self.tracks_near_geometry(end, distance_start_end)
 
-        tracks_for_subgraph = list(self.tracks_near_gnss(data, distance=distance, interpolate=interpolate))
+        tracks_for_subgraph = self.tracks_near_geometries(data, distance=distance, interpolate=interpolate)
+        tracks_for_subgraph.extend(start_tracks)
+        tracks_for_subgraph.extend(end_tracks)
+        tracks_for_subgraph = list(set(tracks_for_subgraph))
         subgraph = self.subgraph_for_tracks(tracks_for_subgraph)
 
         valid_paths_list = list()
@@ -682,6 +691,7 @@ class RailwayMap:
                 valid_paths_list.extend(valid_paths_temp)
 
         return valid_paths_list
+
 
 
     @staticmethod
